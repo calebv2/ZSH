@@ -1,13 +1,25 @@
 #!/usr/bin/env bash
-# Sets up zsh + Oh My Zsh + Powerlevel10k for the current user (Debian, Ubuntu, Proxmox).
+# Asks what to install: zsh (with Oh My Zsh + Powerlevel10k), Tailscale and/or PM2 (Debian, Ubuntu).
+# On a Proxmox node it first asks which container or VM to install on; on any other machine it installs
+# on that machine, for the current user.
 # Safe to run again: existing clones are kept, and changed config files are backed up first.
 set -euo pipefail
+
+# The setup itself, kept as text so that a node can hand it to a container or VM.
+IFS= read -r -d '' SETUP <<'SETUPEOF' || true
+# WANT lists what to install: any of zsh, tailscale, pm2.
+set -euo pipefail
+export DEBIAN_FRONTEND=noninteractive
+want() { [[ " $WANT " == *" $1 "* ]]; }
+failed=()
 
 SUDO=""
 if [ "$(id -u)" -ne 0 ]; then SUDO="sudo"; fi
 
 missing=()
-for c in zsh git curl; do command -v "$c" >/dev/null 2>&1 || missing+=("$c"); done
+need=(curl)
+if want zsh; then need+=(zsh git); fi
+for c in "${need[@]}"; do command -v "$c" >/dev/null 2>&1 || missing+=("$c"); done
 if [ "${#missing[@]}" -gt 0 ]; then
   echo "Installing: ${missing[*]}"
   # A failing repo (such as Proxmox's enterprise one without a subscription) must not stop the setup.
@@ -15,6 +27,7 @@ if [ "${#missing[@]}" -gt 0 ]; then
   $SUDO apt-get install -y "${missing[@]}"
 fi
 
+if want zsh; then
 OMZ="$HOME/.oh-my-zsh"
 clone() { if [ -d "$2/.git" ]; then echo "Already there: $2"; else git clone --depth=1 "$1" "$2"; fi; }
 clone https://github.com/ohmyzsh/ohmyzsh.git "$OMZ"
@@ -761,4 +774,177 @@ typeset -g POWERLEVEL9K_CONFIG_FILE=${${(%):-%x}:a}
 P10KEOF
 
 $SUDO chsh -s "$(command -v zsh)" "$(id -un)"
-echo "Done. Log out and back in, or run: exec zsh -l"
+fi
+
+if want tailscale; then
+  if command -v tailscale >/dev/null 2>&1; then
+    echo "Already there: tailscale"
+  elif curl -fsSL https://tailscale.com/install.sh | sh; then
+    :
+  elif [ -f /etc/apt/sources.list.d/tailscale.list ] && $SUDO apt-get install -y tailscale tailscale-archive-keyring; then
+    # Tailscale's installer stops if any apt repo fails to update (Proxmox's enterprise one does), but by then
+    # its own repo has been added, so the package can be installed directly.
+    echo "Tailscale installed despite the apt update errors above."
+  else
+    failed+=(Tailscale)
+  fi
+  if command -v tailscale >/dev/null 2>&1; then
+    tailscale ip -4 >/dev/null 2>&1 || echo "Tailscale is not connected yet. To sign in, run: ${SUDO:+$SUDO }tailscale up"
+    [ -e /dev/net/tun ] || echo "Note: /dev/net/tun is missing. In a Proxmox container, turn on TUN for it before running tailscale up."
+  fi
+fi
+
+install_pm2() {
+  if ! command -v npm >/dev/null 2>&1; then
+    # NodeSource has the current long-term Node.js. If it cannot be added, the distro's own Node.js is used.
+    curl -fsSL https://deb.nodesource.com/setup_lts.x | $SUDO bash - || echo "Could not add NodeSource; using the distro's Node.js."
+    $SUDO apt-get install -y nodejs || return 1
+    command -v npm >/dev/null 2>&1 || $SUDO apt-get install -y npm || return 1
+  fi
+  $SUDO npm install -g pm2 && pm2 -v >/dev/null
+}
+if want pm2; then
+  if command -v pm2 >/dev/null 2>&1; then
+    echo "Already there: pm2"
+  elif install_pm2; then
+    echo "PM2 installed. To have its apps start again after a reboot, run: pm2 startup"
+  else
+    failed+=(PM2)
+  fi
+fi
+
+if [ "${#failed[@]}" -gt 0 ]; then
+  echo "WARNING: could not install: ${failed[*]}. Everything else you chose is set up." >&2
+  exit 1
+fi
+if want zsh; then echo "Done. Log out and back in, or run: exec zsh -l"; else echo "Done."; fi
+SETUPEOF
+
+die() { echo "ERROR: $*" >&2; exit 1; }
+ask() { read -rp "$1" REPLY || die "no answer given."; }
+yes_to() { ask "$1 [y/N] "; [[ "$REPLY" =~ ^[Yy] ]]; }
+choose() { # sets WANT; $1 = where it will be installed
+  local n
+  echo "What should be installed on $1?"
+  echo "  1  Zsh        (Oh My Zsh, Powerlevel10k and your settings)"
+  echo "  2  Tailscale"
+  echo "  3  PM2        (with Node.js if it is missing)"
+  while true; do
+    ask "Type the numbers you want, such as 1 2, or 'all': "
+    if [ "$REPLY" = all ]; then REPLY="1 2 3"; fi
+    WANT=""
+    for n in ${REPLY//[^0-9a-zA-Z]/ }; do
+      case "$n" in
+        1) WANT+=" zsh" ;;
+        2) WANT+=" tailscale" ;;
+        3) WANT+=" pm2" ;;
+        *) WANT=""; break ;;
+      esac
+    done
+    if [ -n "$WANT" ]; then return; fi
+    echo "Please use only the numbers 1, 2 and 3."
+  done
+}
+set_up_here() { choose "this machine"; WANT="$WANT" exec bash -c "$SETUP"; }
+
+if ! command -v pveversion >/dev/null 2>&1; then
+  set_up_here
+fi
+
+[ "$(id -u)" -eq 0 ] || die "on a Proxmox node, run this as root."
+
+cts="$(pct list | awk 'NR>1 {print $1, $2, $NF}')"
+vms="$(qm list | awk 'NR>1 {print $1, $3, $2}')"
+echo "Containers and VMs on $(hostname):"
+{
+  if [ -n "$cts" ]; then sed 's/^/CT /' <<<"$cts"; fi
+  if [ -n "$vms" ]; then sed 's/^/VM /' <<<"$vms"; fi
+} | awk '{printf "  %-3s %-6s %-8s %s\n", $1, $2, $3, $4}'
+
+kind=""
+while [ -z "$kind" ]; do
+  ask "Which one should be set up? Type its number (or 'node' for this node itself): "
+  id="$REPLY"
+  if [ "$id" = node ]; then set_up_here
+  elif [[ ! "$id" =~ ^[0-9]+$ ]]; then echo "Please type a number from the list."
+  elif grep -q "^$id " <<<"$cts"; then kind=ct; tool=pct
+  elif grep -q "^$id " <<<"$vms"; then kind=vm; tool=qm
+  else echo "There is no container or VM $id on this node."
+  fi
+done
+if [ "$kind" = ct ]; then choose "container $id"; else choose "VM $id"; fi
+
+started=""
+if [ "$($tool status "$id")" != "status: running" ]; then
+  yes_to "$id is not running. Start it?" || die "$id has to be running."
+  $tool start "$id"
+  started=1
+fi
+
+f=/root/.zsh-setup.sh # where the setup is put inside the container or VM; removed afterwards
+rc=0
+
+if [ "$kind" = ct ]; then
+  in_ct() { pct exec "$id" -- env HOME=/root "$@"; }
+  in_ct sh -c 'command -v bash && command -v apt-get' >/dev/null || die "container $id is not Debian or Ubuntu."
+
+  # Tailscale needs /dev/net/tun, which containers do not get by default.
+  if [[ "$WANT" == *tailscale* ]] && ! in_ct test -e /dev/net/tun; then
+    if yes_to "Tailscale needs network tunnel (TUN) access in container $id. Turn it on? This restarts the container."; then
+      n=0; conf="$(pct config "$id")"
+      while grep -q "^dev$n:" <<<"$conf"; do n=$((n + 1)); done
+      if pct set "$id" "--dev$n" /dev/net/tun; then
+        pct reboot "$id"
+        started=1
+      else
+        echo "WARNING: could not turn on TUN; Tailscale will be installed but will not connect." >&2
+      fi
+    else
+      echo "Leaving it off; Tailscale will be installed but will not connect."
+    fi
+  fi
+
+  if [ -n "$started" ]; then
+    echo "Waiting for container $id to get online..."
+    for ((i = 0; i < 30; i++)); do
+      if in_ct getent hosts github.com >/dev/null 2>&1; then break; fi
+      sleep 2
+    done
+  fi
+
+  tmp="$(mktemp)"; trap 'rm -f "$tmp"' EXIT
+  printf '%s' "$SETUP" > "$tmp"
+  pct push "$id" "$tmp" "$f"
+  in_ct WANT="$WANT" bash "$f" || rc=$?
+  in_ct rm -f "$f" || true
+  [ "$rc" -eq 0 ] || die "not everything could be installed in container $id; see the messages above."
+  echo
+  echo "Container $id is ready. Open it with:       pct enter $id"
+  if [[ "$WANT" == *tailscale* ]]; then echo "If Tailscale is not signed in yet, run:   pct exec $id -- tailscale up"; fi
+else
+  for ((i = 0; i < (${started:+30} + 1); i++)); do
+    if qm agent "$id" ping >/dev/null 2>&1; then break; fi
+    sleep 2
+  done
+  qm agent "$id" ping >/dev/null 2>&1 || die "VM $id does not answer through the QEMU guest agent. Install qemu-guest-agent in it and turn the agent on in the VM's options, or run this script inside the VM."
+
+  # Runs a command in the VM, prints what it printed, and returns its exit code. Extra qm options go in $QMOPT.
+  QMOPT=()
+  in_vm() {
+    qm guest exec "$id" --timeout 1800 "${QMOPT[@]}" -- env HOME=/root "$@" | perl -MJSON -0777 -ne '
+      my $r = decode_json($_); binmode STDOUT, ":utf8";
+      print $r->{"out-data"} // ""; print $r->{"err-data"} // "";
+      exit($r->{exitcode} // 1);'
+  }
+  in_vm sh -c 'command -v bash && command -v apt-get' >/dev/null || die "VM $id is not Debian or Ubuntu."
+  QMOPT=(--pass-stdin 1)
+  printf '%s' "$SETUP" | gzip | base64 -w0 | in_vm sh -c "base64 -d | gunzip > $f"
+  QMOPT=()
+  echo "Setting up VM $id for its root user. This prints nothing until it is finished..."
+  in_vm WANT="$WANT" bash "$f" || rc=$?
+  in_vm rm -f "$f" || true
+  [ "$rc" -eq 0 ] || die "not everything could be installed in VM $id; see the messages above."
+  echo
+  echo "VM $id is ready."
+  if [[ "$WANT" == *tailscale* ]]; then echo "If Tailscale is not signed in yet, log in to the VM and run: tailscale up"; fi
+fi
